@@ -53,12 +53,11 @@ npx wrangler deploy
 
 ## Collegamento a Claude
 
-1. Apri l'indirizzo del Worker: la pagina mostra l'URL del connettore (`…/mcp`).
-2. Su claude.ai, da computer: **Personalizza › Connettori** → aggiungi un connettore
-   personalizzato → nome `LALAL.AI`, incolla l'URL e conferma.
+1. Apri l'indirizzo del Worker: la pagina mostra l'URL del connettore, che finisce con `/mcp`.
+2. In Claude (web, desktop o app): **Connettori** → **Aggiungi connettore personalizzato** →
+   nome `LALAL.AI`, incolla l'URL e conferma.
 3. Premi **Connetti** e inserisci la activation key.
 
-Una volta aggiunto, il connettore è disponibile anche nell'app sul telefono.
 Per scollegarlo basta **Disconnetti** in Claude. Per azzerare tutti gli accessi in un colpo,
 svuota lo spazio KV `OAUTH_KV` dal pannello Cloudflare.
 

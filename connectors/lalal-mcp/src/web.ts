@@ -26,10 +26,9 @@ function homePage(origin: string): Response {
 <p>Il server è attivo. Questo è l’indirizzo da inserire in Claude:</p>
 <p><input type="text" readonly value="${esc(mcpUrl)}" aria-label="Indirizzo del connettore"></p>
 <ol>
-  <li>Su claude.ai, da computer, apri <strong>Personalizza › Connettori</strong> (Customize › Connectors) e scegli di aggiungere un connettore personalizzato.</li>
-  <li>Dagli un nome, ad esempio <strong>LALAL.AI</strong>, incolla l’indirizzo qui sopra e conferma.</li>
+  <li>In Claude apri i <strong>Connettori</strong> e scegli <strong>Aggiungi connettore personalizzato</strong>.</li>
+  <li>Dagli un nome, ad esempio <strong>LALAL.AI</strong>, e incolla l’indirizzo qui sopra, compreso <code>/mcp</code> finale.</li>
   <li>Premi <strong>Connetti</strong> e inserisci la tua activation key di LALAL.AI.</li>
-</ol>
-<p class="muted">Da quel momento il connettore è disponibile anche nell’app sul telefono.</p>`,
+</ol>`,
   });
 }
