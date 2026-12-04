@@ -2,16 +2,19 @@
 /**
  * Graziella — direzione generale vocale di InFormaMedica.
  *
- * Server minimale senza dipendenze npm: serve i file statici, fa da proxy
- * streaming verso l'API Claude (la chiave resta sul server, mai nel browser),
+ * Server minimale (una sola dipendenza: l'SDK ufficiale Anthropic): serve i
+ * file statici, fa da proxy streaming verso l'API Claude (la chiave resta sul
+ * server, mai nel browser),
  * offre voce e dettatura ElevenLabs se configurate, e archivia su disco le
  * conversazioni e i documenti prodotti.
  */
 import { createServer } from 'node:http';
 import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { join, dirname, extname, resolve, basename } from 'node:path';
+import { join, dirname, extname, resolve, basename, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { timingSafeEqual } from 'node:crypto';
+import Anthropic from '@anthropic-ai/sdk';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(ROOT, 'public');
@@ -51,15 +54,28 @@ const SESSIONS_DIR = join(DATA_DIR, 'sessions');
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
-const ANTHROPIC_BASE = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
-const MODEL = process.env.GRAZIELLA_MODEL || 'claude-sonnet-5';
+const MODEL = process.env.GRAZIELLA_MODEL || 'claude-opus-5-5';
 const MODEL_DOC = process.env.GRAZIELLA_MODEL_DOC || MODEL;
+// A voce conta la prontezza: sforzo basso. Per i documenti conta la qualità.
+const EFFORT_VOCE = process.env.GRAZIELLA_EFFORT || 'low';
+const EFFORT_DOC = process.env.GRAZIELLA_EFFORT_DOC || 'high';
 const ACCESS_CODE = process.env.GRAZIELLA_ACCESS_CODE || '';
 const EL_KEY = process.env.ELEVENLABS_API_KEY || '';
-const EL_TTS_MODEL = process.env.ELEVENLABS_TTS_MODEL || 'eleven_multilingual_v2';
+// Turbo v2.5: bassa latenza (si legge frase per frase) ed è lo stesso modello
+// con cui la voce di Graziella gira già nell'agente ElevenLabs.
+const EL_TTS_MODEL = process.env.ELEVENLABS_TTS_MODEL || 'eleven_turbo_v2_5';
+// Solo questi modelli accettano language_code: agli altri, mandarlo produce un errore.
+const EL_MODELLI_CON_LINGUA = /^eleven_(turbo|flash)_v2_5$/;
 const EL_STT_MODEL = process.env.ELEVENLABS_STT_MODEL || 'scribe_v1';
 const EL_VOCE_PREDEFINITA = process.env.ELEVENLABS_VOICE_ID || 'DVR8HkJ1RuPcPSuAW7Q9';
 const MAX_BODY = 2 * 1024 * 1024;
+
+// L'SDK legge da solo ANTHROPIC_BASE_URL e ritenta in automatico su
+// sovraccarico (529), limiti di frequenza (429) e cadute di rete.
+const anthropic = ANTHROPIC_KEY ? new Anthropic({ apiKey: ANTHROPIC_KEY, maxRetries: 3 }) : null;
+
+// Se il modello declina per policy, l'API riprova da sola su un modello di riserva.
+const FALLBACK = { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' };
 const MAX_AUDIO = 20 * 1024 * 1024;
 
 const MIME = {
@@ -127,6 +143,13 @@ const nowRome = () =>
 const todayStamp = () =>
   new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Rome' }); // YYYY-MM-DD
 
+// Confronto a tempo costante: non rivela quanti caratteri del codice sono giusti.
+const codiceGiusto = (fornito) => {
+  const a = Buffer.from(fornito);
+  const b = Buffer.from(ACCESS_CODE);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+
 const safeName = (name) => basename(String(name || '')).replace(/[^A-Za-z0-9._-]/g, '');
 
 // ------------------------------------------------------- prompt di sistema
@@ -162,15 +185,16 @@ async function buildSystem({ operatore, canale }) {
     readText(join(PERSONA_DIR, 'contesto.md')),
   ]);
   const chi = operatore?.nome ? `${operatore.nome}${operatore.ruolo ? ` — ${operatore.ruolo}` : ''}` : 'non specificato';
+  const regole = canale === 'voce' ? REGOLE_VOCE : canale === 'testo' ? REGOLE_TESTO : '';
+  // Parte fissa prima (messa in cache: risposte più rapide ed economiche),
+  // parte che cambia a ogni richiesta (ora, interlocutore) dopo.
   return [
-    persona,
-    '\n---\n',
-    contesto,
-    '\n---\n# Sessione in corso\n',
-    `- Adesso: ${nowRome()} (Europe/Rome)\n`,
-    `- Con chi stai parlando: ${chi}\n`,
-    canale === 'voce' ? REGOLE_VOCE : REGOLE_TESTO,
-  ].join('');
+    { type: 'text', text: [persona, '\n---\n', contesto, regole].join(''), cache_control: { type: 'ephemeral' } },
+    {
+      type: 'text',
+      text: ['# Sessione in corso\n', `- Adesso: ${nowRome()} (Europe/Rome)\n`, `- Con chi stai parlando: ${chi}\n`].join(''),
+    },
+  ];
 }
 
 // Tiene solo i campi che l'API accetta e scarta i turni vuoti.
@@ -190,67 +214,29 @@ function normalizeMessages(messages) {
   return out.slice(-60);
 }
 
-async function callClaude({ system, messages, maxTokens, model, stream }) {
-  if (!ANTHROPIC_KEY) {
+function serveChiave() {
+  if (!anthropic) {
     const err = new Error('ANTHROPIC_API_KEY non è configurata sul server');
     err.status = 503;
     throw err;
   }
-  const res = await fetch(`${ANTHROPIC_BASE}/v1/messages`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': ANTHROPIC_KEY,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: model || MODEL,
-      max_tokens: maxTokens,
-      system,
-      messages,
-      ...(stream ? { stream: true } : {}),
-    }),
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => '');
-    const err = new Error(`API Claude ${res.status}: ${detail.slice(0, 600)}`);
-    err.status = res.status === 401 ? 401 : 502;
-    throw err;
-  }
-  return res;
+  return anthropic;
 }
 
-// Legge lo stream SSE dell'API e produce i soli delta di testo.
-async function* streamText(res) {
-  const decoder = new TextDecoder();
-  let buffer = '';
-  for await (const chunk of res.body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let cut;
-    while ((cut = buffer.indexOf('\n\n')) !== -1) {
-      const block = buffer.slice(0, cut);
-      buffer = buffer.slice(cut + 2);
-      for (const line of block.split('\n')) {
-        if (!line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') continue;
-        let evt;
-        try {
-          evt = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta') {
-          yield { text: evt.delta.text };
-        } else if (evt.type === 'message_delta' && evt.delta?.stop_reason) {
-          yield { stop: evt.delta.stop_reason };
-        } else if (evt.type === 'error') {
-          yield { error: evt.error?.message || 'errore dello stream' };
-        }
-      }
-    }
-  }
+// Traduce gli errori dell'API in frasi comprensibili per chi usa l'app.
+function erroreLeggibile(err) {
+  if (err instanceof Anthropic.AuthenticationError) return 'la chiave ANTHROPIC_API_KEY non è valida';
+  if (err instanceof Anthropic.PermissionDeniedError) return 'la chiave non ha accesso a questo modello';
+  if (err instanceof Anthropic.NotFoundError) return `modello non trovato (${MODEL}): controlla GRAZIELLA_MODEL`;
+  if (err instanceof Anthropic.RateLimitError) return 'troppe richieste in poco tempo: riprova fra qualche secondo';
+  if (err instanceof Anthropic.InternalServerError) return 'il servizio Claude è momentaneamente sovraccarico: riprova';
+  if (err instanceof Anthropic.APIConnectionError) return 'il server non riesce a raggiungere Claude: controlla la connessione';
+  if (err instanceof Anthropic.APIError) return `errore dell'API Claude (${err.status ?? '?'}): ${err.message}`;
+  return err?.message || String(err);
 }
+
+const RIFIUTO =
+  'Su questa richiesta non posso aiutarti. Se pensi che sia un errore, riformulala o chiedi direttamente al Dottore.';
 
 // ------------------------------------------------------------------ rotte
 
@@ -266,8 +252,10 @@ async function handleChat(req, res) {
   // spesso di prima (ogni volta che qualcuno le parla sopra): senza questa
   // guardia, scrivere su una connessione già chiusa manda in crash il server.
   let chiusa = false;
+  let stream = null;
   res.on('close', () => {
     chiusa = true;
+    stream?.abort(); // interrotta: non generare oltre, si spreca solo
   });
 
   res.writeHead(200, {
@@ -286,24 +274,25 @@ async function handleChat(req, res) {
   };
 
   try {
-    const upstream = await callClaude({
+    stream = serveChiave().beta.messages.stream({
+      model: MODEL,
+      // Il ragionamento consuma token dello stesso budget: un tetto troppo basso
+      // darebbe risposte vuote o troncate. La brevità la impone il prompt.
+      max_tokens: canale === 'voce' ? 4000 : 8000,
       system,
       messages,
-      model: MODEL,
-      maxTokens: canale === 'voce' ? 700 : 1800,
-      stream: true,
+      output_config: { effort: EFFORT_VOCE },
+      ...FALLBACK,
     });
-    for await (const part of streamText(upstream)) {
-      if (chiusa) {
-        upstream.body?.cancel?.().catch(() => {}); // interrotta: non generare oltre, si spreca solo
-        break;
-      }
-      if (part.text) emit('delta', { text: part.text });
-      else if (part.error) emit('error', { error: part.error });
-    }
+    stream.on('text', (text) => emit('delta', { text }));
+    const finale = await stream.finalMessage();
+    if (finale.stop_reason === 'refusal') emit('delta', { text: RIFIUTO });
     emit('done', {});
   } catch (err) {
-    emit('error', { error: err.message });
+    if (!(err instanceof Anthropic.APIUserAbortError) && !chiusa) {
+      console.error('[graziella] chat:', err?.message || err);
+      emit('error', { error: erroreLeggibile(err) });
+    }
   }
   if (!chiusa) res.end();
 }
@@ -329,15 +318,18 @@ async function handleDocumento(req, res) {
   ].join('\n');
 
   try {
-    const upstream = await callClaude({
-      system,
-      messages: [...messages, { role: 'user', content: richiesta }],
-      model: MODEL_DOC,
-      maxTokens: 4000,
-      stream: false,
-    });
-    const data = await upstream.json();
-    const markdown = (data.content || [])
+    const finale = await serveChiave()
+      .beta.messages.stream({
+        model: MODEL_DOC,
+        max_tokens: 16000,
+        system,
+        messages: [...messages, { role: 'user', content: richiesta }],
+        output_config: { effort: EFFORT_DOC },
+        ...FALLBACK,
+      })
+      .finalMessage();
+    if (finale.stop_reason === 'refusal') return sendJson(res, 422, { error: RIFIUTO });
+    const markdown = finale.content
       .filter((b) => b.type === 'text')
       .map((b) => b.text)
       .join('')
@@ -346,7 +338,8 @@ async function handleDocumento(req, res) {
     const titolo = (markdown.match(/^#\s+(.+)$/m)?.[1] || scelta.titolo).trim();
     sendJson(res, 200, { finalitaId: scelta.id, finalitaTitolo: scelta.titolo, titolo, markdown });
   } catch (err) {
-    sendJson(res, err.status || 500, { error: err.message });
+    console.error('[graziella] documento:', err?.message || err);
+    sendJson(res, err.status === 503 ? 503 : 502, { error: erroreLeggibile(err) });
   }
 }
 
@@ -433,20 +426,33 @@ async function handleTts(req, res) {
   const voiceId = safeName(body.voiceId);
   if (!text.trim()) return sendJson(res, 400, { error: 'testo mancante' });
   if (!voiceId) return sendJson(res, 400, { error: 'voce non selezionata' });
-  const upstream = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`,
-    {
+  // Se il browser rinuncia (Graziella interrotta), si chiude anche la richiesta a ElevenLabs.
+  const annulla = new AbortController();
+  res.on('close', () => annulla.abort());
+  const richiesta = { text, model_id: EL_TTS_MODEL };
+  if (EL_MODELLI_CON_LINGUA.test(EL_TTS_MODEL)) richiesta.language_code = 'it';
+  let upstream;
+  try {
+    upstream = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}?output_format=mp3_44100_128`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'xi-api-key': EL_KEY },
-      body: JSON.stringify({ text, model_id: EL_TTS_MODEL, language_code: 'it' }),
-    },
-  );
+      body: JSON.stringify(richiesta),
+      signal: annulla.signal,
+    });
+  } catch (err) {
+    if (annulla.signal.aborted) return;
+    return sendJson(res, 502, { error: `ElevenLabs non raggiungibile: ${err.message}` });
+  }
   if (!upstream.ok) {
     const detail = await upstream.text().catch(() => '');
     return sendJson(res, 502, { error: `ElevenLabs ${upstream.status}: ${detail.slice(0, 300)}` });
   }
   res.writeHead(200, { 'content-type': 'audio/mpeg', 'cache-control': 'no-store' });
-  for await (const chunk of upstream.body) res.write(chunk);
+  try {
+    for await (const chunk of upstream.body) res.write(chunk);
+  } catch {
+    /* connessione chiusa a metà: niente da fare */
+  }
   res.end();
 }
 
@@ -483,8 +489,10 @@ async function handleStt(req, res) {
   const audio = await readBody(req, MAX_AUDIO);
   if (!audio.length) return sendJson(res, 400, { error: 'audio vuoto' });
   const tipo = req.headers['content-type'] || 'audio/webm';
+  // Safari registra in mp4, Chrome ed Edge in webm: l'estensione deve combaciare.
+  const estensione = /mp4|m4a|aac/.test(tipo) ? 'm4a' : /ogg/.test(tipo) ? 'ogg' : /wav/.test(tipo) ? 'wav' : 'webm';
   const form = new FormData();
-  form.append('file', new Blob([audio], { type: tipo }), 'registrazione.webm');
+  form.append('file', new Blob([audio], { type: tipo }), `registrazione.${estensione}`);
   form.append('model_id', EL_STT_MODEL);
   form.append('language_code', 'ita');
   try {
@@ -507,7 +515,7 @@ async function handleStt(req, res) {
 async function serveStatic(res, urlPath) {
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
   const full = resolve(PUBLIC_DIR, rel);
-  if (!full.startsWith(PUBLIC_DIR)) {
+  if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + sep)) {
     res.writeHead(403).end('vietato');
     return;
   }
@@ -533,8 +541,8 @@ const server = createServer(async (req, res) => {
     if (path.startsWith('/api/')) {
       // Il codice d'accesso protegge solo le API: i file statici non contengono nulla.
       if (ACCESS_CODE && path !== '/api/config') {
-        const fornito = req.headers['x-graziella-code'] || url.searchParams.get('code') || '';
-        if (fornito !== ACCESS_CODE) return sendJson(res, 401, { error: 'codice di accesso errato' });
+        const fornito = String(req.headers['x-graziella-code'] || url.searchParams.get('code') || '');
+        if (!codiceGiusto(fornito)) return sendJson(res, 401, { error: 'codice di accesso errato' });
       }
 
       if (path === '/api/config' && req.method === 'GET') {
@@ -543,6 +551,7 @@ const server = createServer(async (req, res) => {
           operatori,
           finalita: finalita.map(({ id, titolo, icona, descrizione }) => ({ id, titolo, icona, descrizione })),
           modello: MODEL,
+          voceModello: EL_KEY ? EL_TTS_MODEL : null,
           chiavePresente: Boolean(ANTHROPIC_KEY),
           elevenlabs: Boolean(EL_KEY),
           codiceRichiesto: Boolean(ACCESS_CODE),
@@ -574,7 +583,7 @@ await mkdir(SESSIONS_DIR, { recursive: true });
 
 server.listen(PORT, HOST, () => {
   console.log(`\n  Graziella è in ascolto su http://${HOST}:${PORT}\n`);
-  console.log(`  modello        ${MODEL}${MODEL_DOC !== MODEL ? ` (documenti: ${MODEL_DOC})` : ''}`);
+  console.log(`  modello        ${MODEL} (sforzo ${EFFORT_VOCE})${MODEL_DOC !== MODEL ? ` · documenti: ${MODEL_DOC}` : ''}`);
   console.log(`  chiave Claude  ${ANTHROPIC_KEY ? 'configurata' : 'MANCANTE — esporta ANTHROPIC_API_KEY'}`);
   console.log(`  ElevenLabs     ${EL_KEY ? 'attivo (voce naturale + dettatura)' : 'non configurato (voce del browser)'}`);
   console.log(`  accesso        ${ACCESS_CODE ? 'protetto da codice' : 'libero (solo rete locale)'}`);

@@ -200,17 +200,47 @@ const perVoce = (t) =>
     .replace(/\s+/g, ' ')
     .trim();
 
+// Parole normalizzate (minuscole, senza accenti né punteggiatura): servono a
+// riconoscere quando il microfono sta sentendo la voce di Graziella stessa.
+const parole = (t) =>
+  String(t || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((w) => w.length >= 2);
+
+const CODA_ECO_MS = 3000; // l'eco dagli altoparlanti arriva al riconoscimento con ritardo
+
 class Voce {
   constructor() {
     this.coda = [];
     this.attiva = false;
     this.streamAperto = false;
     this.audio = null;
+    this.fineAudio = null;
     this.onFine = null;
+    this.gen = 0; // cambia a ogni interruzione: ciò che apparteneva al giro prima viene scartato
+    this.richieste = new Set();
+    this.eco = []; // { testo, scade }: frasi dette o in coda, per il filtro anti-eco
   }
 
   get occupata() {
     return this.attiva || this.coda.length > 0;
+  }
+
+  // Graziella sta parlando o ha appena finito: l'audio dagli altoparlanti può
+  // ancora rientrare dal microfono.
+  get inEco() {
+    return this.occupata || this.eco.some((e) => e.scade > Date.now());
+  }
+
+  testoEco() {
+    const ora = Date.now();
+    this.eco = this.eco.filter((e) => e.scade > ora);
+    return this.eco.map((e) => e.testo).join(' ');
   }
 
   apriStream() {
@@ -225,39 +255,88 @@ class Voce {
   dici(testo) {
     const pulito = perVoce(testo);
     if (!S.leggi || !pulito) return;
-    this.coda.push(pulito);
+    const voceItem = { testo: pulito, eco: { testo: pulito, scade: Infinity } };
+    this.eco.push(voceItem.eco);
+    // con ElevenLabs la frase si chiede subito, mentre la precedente sta ancora
+    // suonando: così fra una frase e l'altra non restano buchi di silenzio
+    if (voceEleven()) voceItem.audio = this.prepara(pulito);
+    this.coda.push(voceItem);
     this.pompa();
+  }
+
+  prepara(testo) {
+    const ctrl = new AbortController();
+    this.richieste.add(ctrl);
+    const promessa = api('/api/tts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: testo, voiceId: S.voceScelta.slice(7) }),
+      signal: ctrl.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const dato = await res.json().catch(() => ({}));
+          throw new Error(dato.error || `errore ${res.status}`);
+        }
+        return URL.createObjectURL(await res.blob());
+      })
+      .finally(() => this.richieste.delete(ctrl));
+    promessa.catch(() => {}); // l'errore si gestisce quando tocca a questa frase
+    return promessa;
   }
 
   async pompa() {
     if (this.attiva) return;
-    const testo = this.coda.shift();
-    if (testo === undefined) {
+    const item = this.coda.shift();
+    if (item === undefined) {
       if (!this.streamAperto) this.onFine?.();
       return;
     }
+    const gen = this.gen;
     this.attiva = true;
     statoVoce('parla');
     try {
-      if (voceEleven()) await this.eleven(testo);
-      else await this.browser(testo);
+      if (item.audio && voceEleven()) await this.suona(item.audio, gen);
+      else await this.browser(item.testo);
     } catch (err) {
-      console.warn('[voce]', err);
-      if (voceEleven()) {
+      if (gen === this.gen) {
+        console.warn('[voce]', err);
         // se ElevenLabs non risponde si continua con la voce del browser
         avvisa(`Voce naturale non disponibile (${err.message}): passo alla voce del browser.`, 'avviso', 6000);
         el.voce.value = vociBrowserPreferita() || '';
         S.voceScelta = el.voce.value;
         pref.set('voce', S.voceScelta);
         try {
-          await this.browser(testo);
+          await this.browser(item.testo);
         } catch {
           /* niente audio: la risposta resta comunque scritta */
         }
       }
     }
+    item.eco.scade = Date.now() + CODA_ECO_MS;
+    if (gen !== this.gen) return; // interrotta nel frattempo: taci() ha già azzerato tutto
     this.attiva = false;
     this.pompa();
+  }
+
+  async suona(promessa, gen) {
+    const url = await promessa;
+    if (gen !== this.gen) {
+      URL.revokeObjectURL(url); // arrivata dopo un'interruzione: non va suonata
+      return;
+    }
+    await new Promise((ok) => {
+      const audio = new Audio(url);
+      audio.playbackRate = S.velocita;
+      this.audio = audio;
+      this.fineAudio = ok;
+      audio.onended = ok;
+      audio.onerror = ok;
+      audio.play().catch(ok);
+    });
+    URL.revokeObjectURL(url);
+    this.audio = null;
+    this.fineAudio = null;
   }
 
   browser(testo) {
@@ -275,30 +354,11 @@ class Voce {
     });
   }
 
-  async eleven(testo) {
-    const res = await api('/api/tts', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text: testo, voiceId: S.voceScelta.slice(7) }),
-    });
-    if (!res.ok) {
-      const dato = await res.json().catch(() => ({}));
-      throw new Error(dato.error || `errore ${res.status}`);
-    }
-    const url = URL.createObjectURL(await res.blob());
-    await new Promise((ok) => {
-      const audio = new Audio(url);
-      audio.playbackRate = S.velocita;
-      this.audio = audio;
-      audio.onended = ok;
-      audio.onerror = ok;
-      audio.play().catch(ok);
-    });
-    URL.revokeObjectURL(url);
-    this.audio = null;
-  }
-
   taci() {
+    this.gen++;
+    for (const ctrl of this.richieste) ctrl.abort(); // frasi già chieste a ElevenLabs: non servono più
+    this.richieste.clear();
+    for (const item of this.coda) item.eco.scade = Date.now() + CODA_ECO_MS;
     this.coda = [];
     this.streamAperto = false;
     this.onFine = null; // interruzione voluta: non riprendere l'ascolto da qui
@@ -307,6 +367,8 @@ class Voce {
       this.audio.pause();
       this.audio = null;
     }
+    this.fineAudio?.(); // sblocca la frase che stava suonando
+    this.fineAudio = null;
     this.attiva = false;
   }
 }
@@ -318,6 +380,27 @@ const voceEleven = () => S.voceScelta.startsWith('eleven:');
 
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 const SILENZIO_MS = 1200;
+const COMANDI_STOP = /^(stop|basta|aspetta|fermati|alt|zitta|scusa|ferma)$/;
+
+// Il testo riconosciuto è (quasi tutto) fatto di parole che Graziella sta
+// dicendo o ha appena detto? Allora è la sua voce rientrata dal microfono.
+function eEco(testo) {
+  if (!voce.inEco) return false;
+  const sentite = parole(testo);
+  if (!sentite.length) return true; // solo rumore mentre lei parla
+  const sue = new Set(parole(voce.testoEco()));
+  if (!sue.size) return false;
+  const coincidenti = sentite.filter((w) => sue.has(w)).length;
+  return coincidenti / sentite.length >= 0.6;
+}
+
+// Basta per interromperla? Mentre parla servono almeno due parole vere (o un
+// "basta"/"aspetta"), così un colpo di tosse o un rumore non la zittiscono.
+function eInterruzione(testo) {
+  const p = parole(testo);
+  if (!voce.occupata) return p.length >= 1;
+  return p.length >= 2 || (p.length === 1 && COMANDI_STOP.test(p[0]));
+}
 
 class AscoltoBrowser {
   constructor({ onFrase, onInterim, onStato, onAttivita }) {
@@ -345,13 +428,20 @@ class AscoltoBrowser {
     rec.onresult = (e) => {
       let interim = '';
       let vociva = false;
+      let nuovo = false;
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const r = e.results[i];
         const testo = r[0].transcript;
+        // senza cuffie il microfono sente Graziella dagli altoparlanti: quello
+        // che coincide con ciò che lei sta dicendo è eco, non va né ascoltato
+        // né preso come un'interruzione
+        if (eEco(testo)) continue;
+        nuovo = true;
         if (r.isFinal) this.pendente += `${testo.trim()} `;
         else interim += testo;
-        if (testo.trim().length >= 2) vociva = true;
+        if (eInterruzione(testo)) vociva = true;
       }
+      if (!nuovo) return;
       this.onInterim(this.pendente + interim);
       // parla per davvero (non un rumore isolato): se Graziella sta ancora
       // parlando o pensando, questo è il segnale per farla smettere e ascoltare
@@ -393,6 +483,9 @@ class AscoltoBrowser {
     const frase = this.pendente.trim();
     this.pendente = '';
     this.onInterim('');
+    const p = parole(frase);
+    // un "basta" o "aspetta" detto per zittirla ha già fatto il suo lavoro: non è una domanda
+    if (p.length === 1 && COMANDI_STOP.test(p[0])) return;
     if (frase) this.onFrase(frase);
   }
 
@@ -581,6 +674,7 @@ async function inviaTurno(testo) {
   if (eraInAscolto && !ascoltoContinuo) fermaAscolto();
 
   S.inAttesa = true;
+  aggiornaFinalita();
   el.interim.textContent = '';
   statoVoce('attesa');
   aggiungiBolla('user', contenuto);
@@ -656,15 +750,15 @@ async function inviaTurno(testo) {
     }
   } finally {
     corpo.parentElement.classList.remove('scrive');
+    controllerAttuale = null;
+    S.inAttesa = false; // prima di aggiornaFinalita: con il turno ancora "in attesa" i pulsanti restavano spenti
     if (risposta.trim()) {
       S.messaggi.push({ role: 'assistant', content: risposta });
-      aggiornaFinalita();
       salvaSessione();
     } else if (interrotta && corpo.parentElement.isConnected) {
       corpo.parentElement.remove(); // interrotta prima che arrivasse una sola parola
     }
-    controllerAttuale = null;
-    S.inAttesa = false;
+    aggiornaFinalita();
     voce.chiudiStream();
     const riprendi = ascoltoContinuo || eraInAscolto;
     if (!voce.occupata) riprendiDopoVoce(riprendi);

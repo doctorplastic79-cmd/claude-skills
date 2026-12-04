@@ -7,9 +7,10 @@ ha un ruolo preciso (`persona/graziella.md`) e ogni conversazione può essere
 chiusa in un documento pronto da usare — memo, verbale, procedura, messaggio,
 brief social — tramite i pulsanti "Finalità" a lato.
 
-Nessuna dipendenza da installare: un solo processo Node che serve l'interfaccia
-e fa da proxy verso l'API Claude, così la chiave resta sul server e non nel
-browser di chi usa l'app.
+Un solo processo Node che serve l'interfaccia e fa da proxy verso l'API Claude,
+così la chiave resta sul server e non nel browser di chi usa l'app. Unica
+dipendenza: l'SDK ufficiale Anthropic, che `npm start` scarica da solo al primo
+avvio (ritenta da solo se Claude è sovraccarico o la rete ha un singhiozzo).
 
 ## Avvio rapido (Mac, un doppio clic)
 
@@ -36,7 +37,7 @@ bash setup.sh    # solo la prima volta: chiede le chiavi API e le salva in .env
 npm start
 ```
 
-Apri `http://localhost:8787`. Serve Node 18.17 o più recente (`node --version`);
+Apri `http://localhost:8787`. Serve Node 20 o più recente (`node --version`);
 su Mac senza Node: `brew install node`, oppure il pacchetto da nodejs.org.
 
 Il file `.env` che `setup.sh` scrive resta solo sul tuo computer: è in
@@ -52,10 +53,13 @@ Il file `.env` che `setup.sh` scrive resta solo sul tuo computer: è in
 | `PORT` | no | porta del server, default `8787` |
 | `HOST` | no | default `127.0.0.1` (solo rete locale). Per usarla da altri dispositivi in clinica: `0.0.0.0` |
 | `GRAZIELLA_ACCESS_CODE` | no | se impostata, l'app chiede questo codice prima di ogni chiamata: consigliata se `HOST=0.0.0.0` |
-| `GRAZIELLA_MODEL` | no | default `claude-sonnet-5` |
+| `GRAZIELLA_MODEL` | no | default `claude-opus-5-5` |
 | `GRAZIELLA_MODEL_DOC` | no | modello per la generazione dei documenti, se vuoi differenziarlo dalla conversazione |
+| `GRAZIELLA_EFFORT` | no | quanto ragiona a voce: default `low` (risponde subito); `medium` o `high` per risposte più ponderate ma più lente |
+| `GRAZIELLA_EFFORT_DOC` | no | quanto ragiona sui documenti: default `high` |
 | `GRAZIELLA_DATA_DIR` | no | dove salvare archivio e conversazioni, default `./data` |
 | `ELEVENLABS_API_KEY` | no | attiva voce naturale in italiano e dettatura registrata (vedi sotto) |
+| `ELEVENLABS_TTS_MODEL` | no | default `eleven_turbo_v2_5` (bassa latenza, lingua italiana forzata) |
 | `ELEVENLABS_VOICE_ID` | no | voce fissa di Graziella; default `DVR8HkJ1RuPcPSuAW7Q9`. È la sola voce ElevenLabs proposta nel menu "Voce" (non serve che sia nella libreria dell'account) — per cambiarla si cambia questa variabile, non dal menu |
 
 ## Voce: due modalità, una sola a costo zero
@@ -85,7 +89,9 @@ computer, `localhost` funziona senza altro.
    finito la frase (una pausa) e risponde a voce, breve, come al telefono.
    "Conversazione continua" riattiva il microfono da sola dopo ogni risposta,
    per un dialogo a mani libere; disattivala se preferisci premere il
-   microfono a ogni turno.
+   microfono a ogni turno. Per interromperla mentre parla bastano due parole,
+   oppure «basta» / «aspetta»: la sua stessa voce che rientra dagli
+   altoparlanti viene riconosciuta e ignorata, quindi non si zittisce da sola.
 3. Quando la conversazione contiene abbastanza materiale, apri la colonna
    **Finalità** e scegli cosa produrre: il documento appare scritto a schermo,
    mai dettato a voce. Da lì puoi copiarlo, scaricarlo in `.md` o salvarlo
