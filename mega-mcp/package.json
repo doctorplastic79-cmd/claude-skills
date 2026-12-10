@@ -1,7 +1,7 @@
 {
   "name": "mega-mcp",
-  "version": "1.0.0",
-  "description": "Connettore MCP remoto per MEGA (mega.nz): elenca, cerca ed esporta link dai file del proprio account, utilizzabile come connettore personalizzato su claude.ai",
+  "version": "2.0.0",
+  "description": "Connettore MCP remoto per MEGA (mega.nz): porta l'intero account dentro Claude — lettura, scrittura, organizzazione, caricamenti, download diretti e condivisione",
   "type": "module",
   "main": "server.js",
   "scripts": {
