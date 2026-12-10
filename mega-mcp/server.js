@@ -10,8 +10,10 @@
 //   AUTH_TOKEN     segreto che protegge l'endpoint: l'URL del connettore è
 //                  /mcp/<AUTH_TOKEN>, tutto il resto risponde 401. Firma anche
 //                  i link temporanei di download e di caricamento.
-//   PUBLIC_URL     (facoltativo) indirizzo pubblico del servizio; su Render si
-//                  usa da solo RENDER_EXTERNAL_URL
+//   AUTH_TOKEN_SHA256  in alternativa ad AUTH_TOKEN: impronta SHA-256 del token
+//                  (può stare in un file pubblico, es. il Dockerfile dello Space)
+//   PUBLIC_URL     (facoltativo) indirizzo pubblico del servizio; su Render e su
+//                  Hugging Face si ricava da solo (RENDER_EXTERNAL_URL, SPACE_HOST)
 //   PORT           porta HTTP (default 10000, quella attesa da Render)
 
 import express from 'express'
@@ -22,18 +24,36 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { Storage, File as MegaFile } from 'megajs'
 
-const VERSION = '2.0.0'
+const VERSION = '2.1.0'
 const PORT = Number(process.env.PORT || 10000)
 // Trim: un valore incollato nel pannello dell'hosting porta spesso spazi o un
 // newline finale, che altrimenti farebbero fallire ogni confronto.
 const AUTH_TOKEN = (process.env.AUTH_TOKEN || '').trim()
+// In alternativa al token in chiaro basta la sua impronta SHA-256 (esadecimale):
+// può stare anche in un file pubblico, perché dal hash non si risale al token.
+const AUTH_TOKEN_SHA256 = (process.env.AUTH_TOKEN_SHA256 || '').trim().toLowerCase()
 
-if (!AUTH_TOKEN) {
-  console.error('AUTH_TOKEN mancante: rifiuto di partire senza protezione dell\'endpoint.')
+if (!AUTH_TOKEN && !/^[0-9a-f]{64}$/.test(AUTH_TOKEN_SHA256)) {
+  console.error('AUTH_TOKEN (o AUTH_TOKEN_SHA256) mancante: rifiuto di partire senza protezione dell\'endpoint.')
   process.exit(1)
 }
 
-const LINK_KEY = crypto.createHash('sha256').update('mega-mcp-link:' + AUTH_TOKEN).digest()
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest()
+
+function tokenOk (given) {
+  const g = String(given || '').trim()
+  if (AUTH_TOKEN) {
+    const a = sha256(g); const b = sha256(AUTH_TOKEN)
+    return crypto.timingSafeEqual(a, b)
+  }
+  return crypto.timingSafeEqual(sha256(g), Buffer.from(AUTH_TOKEN_SHA256, 'hex'))
+}
+
+// Chiave dei link firmati: dal token, oppure (con la sola impronta pubblica)
+// anche dalla password MEGA, che è segreta.
+const LINK_KEY = AUTH_TOKEN
+  ? sha256('mega-mcp-link:' + AUTH_TOKEN)
+  : sha256('mega-mcp-link:' + AUTH_TOKEN_SHA256 + ':' + (process.env.MEGA_PASSWORD || '').trim())
 const TRASH_PREFIX = 'cestino:'
 const MAX_BUFFERED_DOWNLOAD = 300 * 1024 * 1024 // per link senza Content-Length
 const MAX_COPY_FILES = 5000
@@ -462,7 +482,8 @@ function verifyLink (token, kind) {
 
 let lastBaseUrl = ''
 function publicBase () {
-  return (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || lastBaseUrl || `http://localhost:${PORT}`).replace(/\/+$/, '')
+  const space = process.env.SPACE_HOST ? `https://${process.env.SPACE_HOST}` : ''
+  return (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || space || lastBaseUrl || `http://localhost:${PORT}`).replace(/\/+$/, '')
 }
 
 // ---------------------------------------------------------------------------
@@ -998,7 +1019,9 @@ app.disable('x-powered-by')
 app.get('/', (req, res) => res.type('text/plain').send(`MEGA MCP ${VERSION} attivo. Endpoint: POST /mcp/<AUTH_TOKEN>`))
 
 app.all('/mcp/:token', express.json({ limit: '25mb' }), async (req, res) => {
-  if (decodeURIComponent(req.params.token).trim() !== AUTH_TOKEN) {
+  let given = ''
+  try { given = decodeURIComponent(req.params.token) } catch {}
+  if (!tokenOk(given)) {
     return res.status(401).json({ error: 'token non valido' })
   }
   const proto = String(req.headers['x-forwarded-proto'] || req.protocol).split(',')[0].trim()

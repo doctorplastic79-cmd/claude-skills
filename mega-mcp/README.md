@@ -39,6 +39,19 @@ Il server è un servizio Node (Express + `megajs` + SDK MCP ufficiale,
 transport Streamable HTTP stateless). Le credenziali MEGA vivono **solo** nelle
 variabili d'ambiente del servizio di hosting, mai nella chat.
 
+## Deploy su Hugging Face Spaces (gratuito, consigliato)
+
+Space Docker con i file di questa cartella (`Dockerfile`, `server.js`,
+`package.json`, `package-lock.json`) e un README con `sdk: docker` e
+`app_port: 7860`. Nel Dockerfile dello Space va l'impronta del token
+(`ENV AUTH_TOKEN_SHA256=…`); nei segreti dello Space (Settings → Variables and
+secrets) solo `MEGA_EMAIL` e `MEGA_PASSWORD`. L'indirizzo pubblico per i link
+temporanei si ricava da `SPACE_HOST`. URL del connettore:
+`https://<utente>-<space>.hf.space/mcp/<token>`.
+
+Rispetto a Render: 16 GB di memoria invece di 512 MB, sospensione solo dopo 48
+ore senza richieste (Render dopo 15 minuti), nessun limite di ore mensili.
+
 ## Deploy su Render (gratuito)
 
 Il servizio è già descritto in `render.yaml` alla radice del repository: ogni

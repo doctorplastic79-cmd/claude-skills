@@ -1,6 +1,6 @@
 {
   "name": "mega-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Connettore MCP remoto per MEGA (mega.nz): porta l'intero account dentro Claude — lettura, scrittura, organizzazione, caricamenti, download diretti e condivisione",
   "type": "module",
   "main": "server.js",
