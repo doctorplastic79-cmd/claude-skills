@@ -318,7 +318,15 @@ async function deleteForever (node, { wait = true } = {}) {
 }
 
 async function copyFile (storage, node, target, name) {
-  const resp = await node.copyTo(target)
+  // megajs copyTo cifra "sul posto" node.key (encryptECB scrive nel buffer):
+  // senza ripristino, da quel momento l'originale si scarica cifrato.
+  const key = Buffer.from(node.key)
+  let resp
+  try {
+    resp = await node.copyTo(target)
+  } finally {
+    node.key = key
+  }
   const f = resp?.f?.[0]
   const copy = f ? storage._importFile(f) : null
   if (copy && name && nfc(copy.name) !== nfc(name)) await copy.rename(name)
